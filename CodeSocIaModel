@@ -1,0 +1,466 @@
+# =====================================================
+# IMPROVED SOC ESTIMATION - LSTM vs MLP
+# =====================================================
+# This is just a comment/title describing what the code does
+
+# ========================
+# PART 0: IMPORT LIBRARIES
+# ========================
+
+import pandas as pd
+# Imports pandas library as 'pd' - used for data manipulation and analysis (DataFrames)
+
+import numpy as np
+# Imports numpy as 'np' - used for numerical operations and array handling
+
+import matplotlib.pyplot as plt
+# Imports matplotlib's pyplot module as 'plt' - used for creating plots and visualizations
+
+from sklearn.preprocessing import MinMaxScaler
+# Imports MinMaxScaler from scikit-learn - scales data to a specified range (0 to 1)
+
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+# Imports evaluation metrics from scikit-learn:
+# - mean_absolute_error: average of absolute differences between predictions and actual values
+# - mean_squared_error: average of squared differences
+# - r2_score: coefficient of determination (how well model fits data, 1.0 = perfect)
+
+import tensorflow as tf
+# Imports TensorFlow library - the deep learning framework
+
+from tensorflow.keras.models import Sequential
+# Imports Sequential model - allows building neural networks layer by layer in sequence
+
+from tensorflow.keras.layers import LSTM, Dense, Dropout, Flatten
+# Imports specific layer types:
+# - LSTM: Long Short-Term Memory layer for time-series data
+# - Dense: Fully connected neural network layer
+# - Dropout: Randomly drops neurons during training to prevent overfitting
+# - Flatten: Converts multi-dimensional data to 1D
+
+from tensorflow.keras.callbacks import EarlyStopping
+# Imports EarlyStopping - stops training when model performance stops improving
+
+from google.colab import files
+# Imports file handling for Google Colab - allows file upload/download
+
+import io
+# Imports input/output module - handles byte streams for file reading
+
+# ========================
+# PART 1: LOAD DATA
+# ========================
+
+print(">>> PLEASE UPLOAD YOUR CSV FILE <<<")
+# Displays message asking user to upload their data file
+
+uploaded = files.upload()
+# Opens file upload dialog in Google Colab and stores uploaded file(s) in 'uploaded' dictionary
+
+filename = next(iter(uploaded))
+# Gets the filename (key) from the uploaded dictionary
+# iter() creates an iterator, next() gets the first item
+
+df = pd.read_csv(io.BytesIO(uploaded[filename]))
+# Reads the CSV file into a pandas DataFrame:
+# - uploaded[filename] gets the file content (bytes)
+# - io.BytesIO() converts bytes to a file-like object
+# - pd.read_csv() reads it as a DataFrame
+
+print("\nData Loaded Successfully!")
+# Prints success message (\n adds a new line before the text)
+
+print(df.head())
+# Displays the first 5 rows of the DataFrame to verify data loaded correctly
+
+# ========================
+# PART 2: FEATURE ENGINEERING
+# ========================
+
+df['Current_cumsum'] = df['Current'].cumsum()
+# Creates a new column 'Current_cumsum' containing cumulative sum of Current column
+# cumsum() adds up all previous values: [1,2,3] becomes [1,3,6]
+# This represents total charge passed through the battery (Coulomb counting)
+
+feature_cols = ['Voltage', 'Current', 'Temperature', 'Current_cumsum']
+# Creates a list of column names to use as input features (X)
+
+target_col = ['SOC']
+# Creates a list with the target column name (what we want to predict)
+
+X = df[feature_cols].values
+# Extracts the feature columns from DataFrame and converts to numpy array
+# Shape will be (145462, 4) - 145,462 rows, 4 features
+
+y = df[target_col].values
+# Extracts the target column (SOC) and converts to numpy array
+# Shape will be (145462, 1) - 145,462 rows, 1 target value
+
+# ========================
+# PART 3: NORMALIZATION
+# ========================
+
+scaler_x = MinMaxScaler(feature_range=(0, 1))
+# Creates a scaler object for input features that will scale values between 0 and 1
+
+scaler_y = MinMaxScaler(feature_range=(0, 1))
+# Creates a separate scaler object for the target (SOC)
+# We use separate scalers so we can inverse transform predictions later
+
+X_scaled = scaler_x.fit_transform(X)
+# Scales the input features:
+# - fit(): learns min and max values from the data
+# - transform(): applies the scaling formula: (x - min) / (max - min)
+# All values now between 0 and 1
+
+y_scaled = scaler_y.fit_transform(y)
+# Scales the target values (SOC) to be between 0 and 1
+
+# ========================
+# PART 4: CREATE TIME SEQUENCES
+# ========================
+
+def create_sequences(X, y, time_steps):
+# Defines a function that creates sequences for time-series prediction
+# Parameters: X (features), y (targets), time_steps (sequence length)
+
+    Xs, ys = [], []
+    # Creates two empty lists to store sequences and their corresponding targets
+    
+    for i in range(len(X) - time_steps):
+    # Loops through data, stopping 'time_steps' before the end
+    # This ensures we always have enough data points for a full sequence
+    
+        Xs.append(X[i:i + time_steps])
+        # Takes a slice of X from position i to i+time_steps (120 consecutive rows)
+        # Adds this sequence to Xs list
+        
+        ys.append(y[i + time_steps])
+        # Takes the target value at position i+time_steps (the 121st value)
+        # This is what the model will try to predict given the sequence
+        
+    return np.array(Xs), np.array(ys)
+    # Converts lists to numpy arrays and returns them
+    # Xs shape: (num_sequences, 120, 4)
+    # ys shape: (num_sequences, 1)
+
+TIME_STEPS = 120
+# Sets the sequence length to 120 time steps (looking back 120 measurements)
+
+X_seq, y_seq = create_sequences(X_scaled, y_scaled, TIME_STEPS)
+# Calls the function to create sequences from scaled data
+# X_seq will have shape approximately (145342, 120, 4)
+# y_seq will have shape approximately (145342, 1)
+
+# ========================
+# PART 5: TRAIN / VAL / TEST SPLIT
+# ========================
+
+total_samples = len(X_seq)
+# Gets the total number of sequences created
+
+train_end = int(total_samples * 0.70)
+# Calculates the index where training data ends (70% of total)
+# int() converts to integer (rounds down)
+
+val_end = int(total_samples * 0.85)
+# Calculates the index where validation data ends (85% of total)
+# So validation is from 70% to 85% (15% of data)
+
+X_train, y_train = X_seq[:train_end], y_seq[:train_end]
+# Splits sequences from start to train_end for training
+# [:train_end] means "from beginning up to (but not including) train_end"
+
+X_val, y_val = X_seq[train_end:val_end], y_seq[train_end:val_end]
+# Splits sequences from train_end to val_end for validation
+# [train_end:val_end] means "from train_end up to (but not including) val_end"
+
+X_test, y_test = X_seq[val_end:], y_seq[val_end:]
+# Splits sequences from val_end to the end for testing
+# [val_end:] means "from val_end to the end"
+
+print("\nData split:")
+# Prints header for split information
+
+print("Train:", X_train.shape)
+# Prints shape of training data, e.g., (101739, 120, 4)
+
+print("Val  :", X_val.shape)
+# Prints shape of validation data, e.g., (21801, 120, 4)
+
+print("Test :", X_test.shape)
+# Prints shape of test data, e.g., (21802, 120, 4)
+
+# ========================
+# PART 6: LSTM MODEL (IMPROVED)
+# ========================
+
+print("\n>>> TRAINING IMPROVED LSTM <<<")
+# Prints message indicating LSTM training is starting
+
+model_lstm = Sequential([
+# Creates a Sequential model (layers stacked one after another) and starts defining layers
+
+    LSTM(64, return_sequences=True, input_shape=(TIME_STEPS, 4)),
+    # First LSTM layer:
+    # - 64: number of LSTM units/neurons
+    # - return_sequences=True: returns output at each time step (needed for stacking LSTM layers)
+    # - input_shape=(120, 4): expects sequences of 120 time steps with 4 features each
+    
+    LSTM(32),
+    # Second LSTM layer:
+    # - 32: number of LSTM units
+    # - return_sequences=False by default: only returns output at the last time step
+    
+    Dropout(0.2),
+    # Dropout layer: randomly sets 20% of inputs to 0 during training
+    # This prevents overfitting by making the network more robust
+    
+    Dense(1)
+    # Output layer: 1 neuron that outputs the predicted SOC value
+])
+
+model_lstm.compile(
+# Configures the model for training
+
+    optimizer='adam',
+    # Uses Adam optimizer - adaptive learning rate optimization algorithm
+    # Automatically adjusts learning rate during training
+    
+    loss='mse',
+    # Loss function is Mean Squared Error
+    # Measures average squared difference between predictions and actual values
+    
+    metrics=['mae']
+    # Also tracks Mean Absolute Error during training for monitoring
+)
+
+model_lstm.fit(
+# Trains the LSTM model
+
+    X_train, y_train,
+    # Training data: inputs and corresponding targets
+    
+    validation_data=(X_val, y_val),
+    # Validation data: used to evaluate model after each epoch
+    # Helps detect overfitting
+    
+    epochs=20,
+    # Maximum number of times to iterate through the entire training dataset
+    
+    batch_size=64,
+    # Number of samples processed before updating model weights
+    # Processes 64 sequences at a time
+    
+    callbacks=[EarlyStopping(patience=4, restore_best_weights=True)],
+    # EarlyStopping callback:
+    # - patience=4: stops training if validation loss doesn't improve for 4 consecutive epochs
+    # - restore_best_weights=True: reverts to the weights from the best epoch
+    
+    verbose=1
+    # Displays progress bar and metrics during training
+)
+
+# ========================
+# PART 7: MLP MODEL (BASELINE)
+# ========================
+
+print("\n>>> TRAINING MLP <<<")
+# Prints message indicating MLP training is starting
+
+model_mlp = Sequential([
+# Creates a Sequential model for MLP (Multi-Layer Perceptron)
+
+    Flatten(input_shape=(TIME_STEPS, 4)),
+    # Flatten layer: converts 3D input (120, 4) into 1D vector of 480 values
+    # This removes temporal structure - treats all time steps as independent features
+    
+    Dense(64, activation='relu'),
+    # First hidden layer:
+    # - 64 neurons
+    # - ReLU activation: returns max(0, x), introduces non-linearity
+    
+    Dense(32, activation='relu'),
+    # Second hidden layer:
+    # - 32 neurons
+    # - ReLU activation
+    
+    Dense(1)
+    # Output layer: 1 neuron for SOC prediction (no activation = linear output)
+])
+
+model_mlp.compile(
+# Configures the MLP model (same settings as LSTM)
+
+    optimizer='adam',
+    # Adam optimizer
+    
+    loss='mse',
+    # Mean Squared Error loss
+    
+    metrics=['mae']
+    # Also track Mean Absolute Error
+)
+
+model_mlp.fit(
+# Trains the MLP model (same training settings as LSTM)
+
+    X_train, y_train,
+    # Training data
+    
+    validation_data=(X_val, y_val),
+    # Validation data
+    
+    epochs=20,
+    # Maximum 20 epochs
+    
+    batch_size=64,
+    # 64 samples per batch
+    
+    callbacks=[EarlyStopping(patience=4, restore_best_weights=True)],
+    # Early stopping with patience=4
+    
+    verbose=1
+    # Show training progress
+)
+
+# ========================
+# PART 8: PREDICTION
+# ========================
+
+pred_lstm_scaled = model_lstm.predict(X_test)
+# Uses trained LSTM model to predict SOC on test data
+# Returns scaled predictions (values between 0 and 1)
+
+pred_mlp_scaled = model_mlp.predict(X_test)
+# Uses trained MLP model to predict SOC on test data
+# Returns scaled predictions (values between 0 and 1)
+
+# Inverse scaling
+
+y_test_real = scaler_y.inverse_transform(y_test)
+# Converts scaled test targets back to original SOC percentage (0-100%)
+# inverse_transform reverses the scaling: x_original = x_scaled * (max - min) + min
+
+pred_lstm_real = scaler_y.inverse_transform(pred_lstm_scaled)
+# Converts LSTM predictions back to original SOC scale (0-100%)
+
+pred_mlp_real = scaler_y.inverse_transform(pred_mlp_scaled)
+# Converts MLP predictions back to original SOC scale (0-100%)
+
+# ========================
+# PART 9: METRICS (SKLEARN STYLE)
+# ========================
+
+def print_metrics(name, y_true, y_pred):
+# Defines a function to calculate and print evaluation metrics
+# Parameters: name (model name), y_true (actual values), y_pred (predicted values)
+
+    mae = mean_absolute_error(y_true, y_pred)
+    # Calculates MAE: average of |actual - predicted|
+    # Example: if predictions are off by 2%, MAE = 2.0
+    
+    mse = mean_squared_error(y_true, y_pred)
+    # Calculates MSE: average of (actual - predicted)²
+    # Penalizes large errors more than small errors
+    
+    rmse = np.sqrt(mse)
+    # Calculates RMSE: square root of MSE
+    # Returns error in same units as original data (SOC %)
+    
+    r2 = r2_score(y_true, y_pred)
+    # Calculates R² score: proportion of variance explained by the model
+    # 1.0 = perfect predictions, 0.0 = predictions as good as average, <0 = worse than average
+
+    print(f"\n--- {name} RESULTS ---")
+    # Prints header with model name (f-string allows inserting variables)
+    
+    print(f"MAE :  {mae:.4f}")
+    # Prints MAE rounded to 4 decimal places
+    
+    print(f"MSE :  {mse:.4f}")
+    # Prints MSE rounded to 4 decimal places
+    
+    print(f"RMSE:  {rmse:.4f}")
+    # Prints RMSE rounded to 4 decimal places
+    
+    print(f"R2  :  {r2:.4f}")
+    # Prints R² score rounded to 4 decimal places
+
+print_metrics("LSTM", y_test_real, pred_lstm_real)
+# Calls function to print metrics for LSTM model
+
+print_metrics("MLP", y_test_real, pred_mlp_real)
+# Calls function to print metrics for MLP model
+
+# ========================
+# PART 10: PLOTS
+# ========================
+
+# SOC comparison
+
+plt.figure(figsize=(14, 6))
+# Creates a new figure for plotting with width=14 inches, height=6 inches
+
+plt.plot(y_test_real, label='Real SOC', color='black', linewidth=2)
+# Plots actual SOC values:
+# - y_test_real: y-axis values (SOC percentages)
+# - label: legend label
+# - color='black': line color
+# - linewidth=2: thickness of the line
+
+plt.plot(pred_lstm_real, label='LSTM Prediction', linestyle='--')
+# Plots LSTM predictions:
+# - linestyle='--': dashed line
+
+plt.plot(pred_mlp_real, label='MLP Prediction', linestyle=':')
+# Plots MLP predictions:
+# - linestyle=':': dotted line
+
+plt.title('Improved SOC Estimation (Almost Overlapping)')
+# Sets the plot title
+
+plt.xlabel('Time Steps')
+# Labels the x-axis
+
+plt.ylabel('SOC (%)')
+# Labels the y-axis
+
+plt.legend()
+# Displays legend showing which line is which (based on labels)
+
+plt.grid(True)
+# Adds a grid to the plot for easier reading
+
+plt.show()
+# Displays the plot
+
+# Error plot
+
+plt.figure(figsize=(14, 4))
+# Creates a new figure for error plot (14 inches wide, 4 inches tall)
+
+plt.plot(y_test_real - pred_lstm_real, label='LSTM Error')
+# Plots LSTM errors:
+# - y_test_real - pred_lstm_real: calculates difference (error) at each point
+# - Positive values = overestimation, negative = underestimation
+
+plt.plot(y_test_real - pred_mlp_real, label='MLP Error', alpha=0.6)
+# Plots MLP errors:
+# - alpha=0.6: makes line 60% opaque (slightly transparent)
+
+plt.title('SOC Estimation Error')
+# Sets title for error plot
+
+plt.ylabel('Error')
+# Labels y-axis as "Error"
+
+plt.legend()
+# Shows legend
+
+plt.grid(True)
+# Adds grid
+
+plt.show()
+# Displays the error plot
+
